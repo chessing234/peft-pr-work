@@ -856,7 +856,8 @@ class LoraConfig(PeftConfig):
         lora_bias (`bool`):
             Defaults to `False`. Whether to enable the bias term for the LoRA B parameter. Typically, this should be
             disabled. The main use case for this is when the LoRA weights were extracted from fully fine-tuned
-            parameters so the bias of those parameters can be taken into account.
+            parameters so the bias of those parameters can be taken into account. Not supported with DoRA or
+            Bayesian-LoRA.
         target_parameters (`List[str]`, *optional*)
             List of parameter names of the parameter names to replace with LoRA. This argument behaves similarly to
             `target_modules`, except that the parameter name should be passed. Generally, you should use
@@ -1386,6 +1387,10 @@ class LoraConfig(PeftConfig):
                 )
             if self.use_dora:
                 raise ValueError("The argument lora_bias=True is not supported for DoRA, please pass use_dora=False")
+            if self.bayesian_lora_config is not None:
+                raise ValueError(
+                    "The argument lora_bias=True is not supported for Bayesian-LoRA, please pass lora_bias=False"
+                )
 
         if self.alora_invocation_tokens is not None and self.task_type != "CAUSAL_LM":
             warnings.warn("aLoRA is currently only supported for CAUSAL_LM task.")

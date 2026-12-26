@@ -15,7 +15,13 @@ import inspect
 
 import pytest
 import torch
-from transformers import AutoModelForSequenceClassification
+from transformers import (
+    AutoModelForSequenceClassification,
+    BertConfig,
+    BertForSequenceClassification,
+    LlamaConfig,
+    LlamaForSequenceClassification,
+)
 
 from peft import (
     AdaLoraConfig,
@@ -610,3 +616,57 @@ class TestSequenceClassificationModels(PeftCommonTester):
             output_without = model(**inputs)
             output_with = model(**inputs, token_type_ids=torch.zeros_like(inputs["input_ids"]))
         assert torch.allclose(output_without.logits, output_with.logits, atol=1e-6, rtol=1e-6)
+
+    @pytest.mark.parametrize(
+        "config_cls,config_kwargs",
+        [
+            (PromptTuningConfig, {"num_virtual_tokens": 4}),
+            (PromptEncoderConfig, {"num_virtual_tokens": 4, "encoder_hidden_size": 32}),
+        ],
+    )
+    def test_prompt_learning_seq_cls_ignores_right_padding(self, config_cls, config_kwargs):
+        # #4388: decoder-only SEQ_CLS with prompt tuning / P-tuning must not read the class score from a pad token.
+        torch.manual_seed(0)
+        llama_config = LlamaConfig(
+            vocab_size=100,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            num_labels=3,
+            pad_token_id=0,
+        )
+        model = get_peft_model(
+            LlamaForSequenceClassification(llama_config),
+            config_cls(task_type="SEQ_CLS", **config_kwargs),
+        ).eval()
+        short = torch.tensor([[12, 13, 14]])
+        batch = torch.tensor([[12, 13, 14, 0, 0, 0, 0], [5, 6, 7, 8, 9, 10, 11]])
+        with torch.no_grad():
+            alone = model(input_ids=short, attention_mask=torch.ones_like(short)).logits[0]
+            batched = model(input_ids=batch, attention_mask=(batch != 0).long()).logits[0]
+        assert torch.allclose(batched, alone, atol=1e-5, rtol=1e-5)
+
+    def test_prompt_learning_bert_seq_cls_keeps_right_padding(self):
+        # Encoder-only classifiers pool the first token, so right padding must stay on the right.
+        torch.manual_seed(0)
+        bert_config = BertConfig(
+            vocab_size=100,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_labels=3,
+            pad_token_id=0,
+        )
+        model = get_peft_model(
+            BertForSequenceClassification(bert_config),
+            PromptTuningConfig(task_type="SEQ_CLS", num_virtual_tokens=4),
+        ).eval()
+        short = torch.tensor([[12, 13, 14]])
+        batch = torch.tensor([[12, 13, 14, 0, 0, 0, 0], [5, 6, 7, 8, 9, 10, 11]])
+        with torch.no_grad():
+            alone = model(input_ids=short, attention_mask=torch.ones_like(short)).logits[0]
+            batched = model(input_ids=batch, attention_mask=(batch != 0).long()).logits[0]
+        assert torch.allclose(batched, alone, atol=1e-5, rtol=1e-5)

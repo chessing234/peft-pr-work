@@ -1944,6 +1944,61 @@ class PeftModel(PushToHubMixin, torch.nn.Module):
             warnings.warn("Token type ids are not supported for parameter efficient tuning. Ignoring token type ids")
             kwargs["token_type_ids"] = None
 
+    def _seq_cls_prompt_learning_pools_last_token(self) -> bool:
+        # Decoder-only classifiers such as Llama read the score from the last non-pad token. Encoder-only models set
+        # is_decoder=False and pool the first token, so they must keep right padding.
+        config = getattr(self, "config", None)
+        if config is None or getattr(config, "is_encoder_decoder", False):
+            return False
+        text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
+        return getattr(text_config, "is_decoder", None) is not False
+
+    def _left_align_right_padded_prompt_learning_inputs(
+        self,
+        inputs_embeds: torch.Tensor,
+        attention_mask: torch.Tensor,
+        num_virtual_tokens: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Move right padding in front of real tokens so the last position is never a pad token.
+
+        Prompt tuning / P-tuning call the base model with inputs_embeds only. Decoder classifiers then pool the last
+        position, which is padding for shorter right-padded rows. Left-aligning those rows, with matching position ids,
+        makes a padded batch agree with running each sequence alone.
+        """
+        mask = attention_mask.to(dtype=torch.bool)
+        if mask[:, -1].all():
+            return inputs_embeds, attention_mask, None
+
+        # A 0 followed by a 1 means the row is not purely right-padded.
+        right_padded = ~((~mask[:, :-1]) & mask[:, 1:]).any(dim=1)
+        if not bool(right_padded.any()):
+            return inputs_embeds, attention_mask, None
+
+        batch_size, seq_len, hidden_size = inputs_embeds.shape
+        device = inputs_embeds.device
+        positions = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch_size, seq_len)
+        pad_lens = seq_len - mask.long().sum(dim=1)
+        src = positions - pad_lens.unsqueeze(1)
+        gathered = inputs_embeds.gather(1, src.clamp(min=0).unsqueeze(-1).expand(batch_size, seq_len, hidden_size))
+        left_embeds = torch.where((src >= 0).unsqueeze(-1), gathered, torch.zeros_like(gathered))
+        new_embeds = torch.where(right_padded.view(batch_size, 1, 1), left_embeds, inputs_embeds)
+
+        left_mask = (positions >= pad_lens.unsqueeze(1)).to(dtype=attention_mask.dtype)
+        new_mask = torch.where(right_padded.unsqueeze(1), left_mask, attention_mask)
+
+        position_ids = torch.zeros(batch_size, num_virtual_tokens + seq_len, dtype=torch.long, device=device)
+        position_ids[:, :num_virtual_tokens] = torch.arange(num_virtual_tokens, device=device)
+        default_token_pos = positions + num_virtual_tokens
+        left_token_pos = torch.where(
+            positions >= pad_lens.unsqueeze(1),
+            (positions - pad_lens.unsqueeze(1)) + num_virtual_tokens,
+            torch.zeros_like(positions),
+        )
+        position_ids[:, num_virtual_tokens:] = torch.where(
+            right_padded.unsqueeze(1), left_token_pos, default_token_pos
+        )
+        return new_embeds, new_mask, position_ids
+
     def _get_peft_specific_model_tags(self):
         """Derive tags for the model card from the adapter's config. For example, setting the
         base model is important for enabling support for HF inference providers but it also makes models more
@@ -2189,14 +2244,10 @@ class PeftModelForSequenceClassification(PeftModel):
                 )
 
         batch_size = _get_batch_size(input_ids, inputs_embeds)
-        if attention_mask is not None:
-            # concat prompt attention mask
-            prefix_attention_mask = torch.ones(batch_size, peft_config.num_virtual_tokens).to(attention_mask.device)
-            attention_mask = torch.cat((prefix_attention_mask, attention_mask), dim=1)
+        token_attention_mask = attention_mask
         self._adjust_prompt_learning_kwargs(peft_config, kwargs=kwargs, remove_token_type_ids=False)
         kwargs.update(
             {
-                "attention_mask": attention_mask,
                 "labels": labels,
                 "output_attentions": output_attentions,
                 "output_hidden_states": output_hidden_states,
@@ -2205,22 +2256,41 @@ class PeftModelForSequenceClassification(PeftModel):
         )
 
         if peft_config.peft_type in (PeftType.PREFIX_TUNING, PeftType.CARTRIDGE):
+            if attention_mask is not None:
+                # concat prompt attention mask
+                prefix_attention_mask = torch.ones(batch_size, peft_config.num_virtual_tokens).to(
+                    attention_mask.device
+                )
+                attention_mask = torch.cat((prefix_attention_mask, attention_mask), dim=1)
+            kwargs["attention_mask"] = attention_mask
             return self._prefix_tuning_forward(input_ids=input_ids, inputs_embeds=inputs_embeds, **kwargs)
-        else:
-            if kwargs.get("token_type_ids", None) is not None:
-                kwargs["token_type_ids"] = torch.cat(
-                    (
-                        torch.zeros(batch_size, peft_config.num_virtual_tokens).to(self.word_embeddings.weight.device),
-                        kwargs["token_type_ids"],
-                    ),
-                    dim=1,
-                ).long()
-            if inputs_embeds is None:
-                inputs_embeds = self.word_embeddings(input_ids)
-            prompts = self.get_prompt(batch_size=batch_size, task_ids=task_ids)
-            prompts = prompts.to(inputs_embeds.dtype)
-            inputs_embeds = torch.cat((prompts, inputs_embeds), dim=1)
-            return self.base_model(inputs_embeds=inputs_embeds, **kwargs)
+
+        if kwargs.get("token_type_ids", None) is not None:
+            kwargs["token_type_ids"] = torch.cat(
+                (
+                    torch.zeros(batch_size, peft_config.num_virtual_tokens).to(self.word_embeddings.weight.device),
+                    kwargs["token_type_ids"],
+                ),
+                dim=1,
+            ).long()
+        if inputs_embeds is None:
+            inputs_embeds = self.word_embeddings(input_ids)
+        if token_attention_mask is not None and self._seq_cls_prompt_learning_pools_last_token():
+            inputs_embeds, token_attention_mask, position_ids = self._left_align_right_padded_prompt_learning_inputs(
+                inputs_embeds, token_attention_mask, peft_config.num_virtual_tokens
+            )
+            if position_ids is not None:
+                kwargs["position_ids"] = position_ids
+        if token_attention_mask is not None:
+            prefix_attention_mask = torch.ones(batch_size, peft_config.num_virtual_tokens).to(
+                token_attention_mask.device
+            )
+            attention_mask = torch.cat((prefix_attention_mask, token_attention_mask), dim=1)
+        kwargs["attention_mask"] = attention_mask
+        prompts = self.get_prompt(batch_size=batch_size, task_ids=task_ids)
+        prompts = prompts.to(inputs_embeds.dtype)
+        inputs_embeds = torch.cat((prompts, inputs_embeds), dim=1)
+        return self.base_model(inputs_embeds=inputs_embeds, **kwargs)
 
     def _prefix_tuning_forward(
         self,

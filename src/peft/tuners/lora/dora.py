@@ -76,6 +76,16 @@ class DoraLinearLayer(nn.Module):
     def _cache_clear(self) -> None:
         self._dora_cache.clear()
 
+    def _apply(self, *args, **kwargs):
+        # `.to()` / dtype moves rewrite parameters but leave tensors stored in the plain dict cache untouched.
+        self._cache_clear()
+        return super()._apply(*args, **kwargs)
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        # Adapter weights live on the parent LoRA layer; loading a new state dict must drop cached norms/weights.
+        self._cache_clear()
+        super()._load_from_state_dict(*args, **kwargs)
+
     def train(self, mode: bool = True):
         if mode:
             self._cache_clear()

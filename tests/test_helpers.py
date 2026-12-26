@@ -22,7 +22,7 @@ from diffusers import StableDiffusionPipeline
 from torch import nn
 from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingArguments
 
-from peft import LoraConfig, PromptTuningConfig, get_peft_model
+from peft import LoraConfig, PromptTuningConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
 from peft.helpers import (
     DoraCaching,
     MontecloraTrainerMixin,
@@ -623,6 +623,39 @@ class TestDoraCaching:
         cached_result_permanent = self.get_output(model, inputs)
         assert torch.allclose(cached_result_permanent, dora_result, atol=atol, rtol=rtol)
         DoraCaching()(enabled=False)
+
+    def test_dora_caching_invalidated_after_weight_reload_and_dtype_move(self):
+        # #4394: cached DoRA inference must match uncached inference after loading new adapter weights or moving dtype
+        # while the model stays in eval mode.
+        torch.manual_seed(0)
+        inputs = torch.randn(4, 16)
+        config = LoraConfig(target_modules=["0"], r=4, use_dora=True, init_lora_weights=False)
+
+        model = get_peft_model(nn.Sequential(nn.Linear(16, 24)), config).eval()
+        with torch.no_grad():
+            with DoraCaching():
+                model(inputs)
+            new_state = {k: torch.randn_like(v) for k, v in get_peft_model_state_dict(model).items()}
+            set_peft_model_state_dict(model, new_state)
+            with DoraCaching():
+                cached_after_load = model(inputs)
+            uncached_after_load = model(inputs)
+        assert torch.allclose(cached_after_load, uncached_after_load, atol=1e-5, rtol=1e-5)
+
+        model = get_peft_model(nn.Sequential(nn.Linear(16, 24)), config).eval()
+        with torch.no_grad():
+            with DoraCaching():
+                model(inputs)
+            model.to(torch.bfloat16)
+            bf16_inputs = inputs.to(torch.bfloat16)
+            with DoraCaching():
+                cached_after_to = model(bf16_inputs)
+                cached_norm = (
+                    model.base_model.model[0].lora_magnitude_vector["default"]._dora_cache.get("weight-norm-default")
+                )
+            uncached_after_to = model(bf16_inputs)
+        assert cached_norm is None or cached_norm.dtype == torch.bfloat16
+        assert torch.allclose(cached_after_to.float(), uncached_after_to.float(), atol=1e-3, rtol=1e-3)
 
 
 class _TinyLinearModel(nn.Module):
